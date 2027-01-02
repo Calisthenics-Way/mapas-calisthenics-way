@@ -1,0 +1,167 @@
+# Genera un mapa por país y los publica en Releases.
+name: Generar mapas
+
+on:
+  workflow_dispatch:
+    inputs:
+      codigos:
+        description: 'Países (códigos separados por espacio)'
+        default: 'CU DO HT JM PR TT BS MX GT BZ SV HN NI CR PA CO VE GY SR EC PE BR BO PY CL AR UY'
+      max_mb:
+        description: 'Tamaño máximo de un mapa en MB'
+        default: '1900'
+
+permissions:
+  contents: write
+
+jobs:
+  mapas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Instalar pmtiles
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo protomaps/go-pmtiles --pattern '*Linux_x86_64.tar.gz' --output pmtiles.tgz
+          tar -xzf pmtiles.tgz pmtiles
+
+      - name: Generar y publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CODIGOS: ${{ inputs.codigos }}
+          MAX_MB: ${{ inputs.max_mb }}
+        run: |
+          python3 - <<'FIN'
+          import datetime, json, os, subprocess, sys, urllib.request
+
+          CODIGOS = os.environ['CODIGOS'].split()
+          MAXIMO = int(os.environ['MAX_MB']) * 1024 * 1024
+          FRONTERAS = ('https://raw.githubusercontent.com/nvkelso/natural-earth-vector/'
+                       'master/geojson/ne_10m_admin_0_countries.geojson')
+
+
+          def correr(*orden):
+              subprocess.run(orden, check=True)
+
+
+          def anillos(geometria):
+              """Contornos exteriores de un país."""
+              c = geometria['coordinates']
+              poligonos = [c] if geometria['type'] == 'Polygon' else c
+              return [p[0] for p in poligonos]
+
+
+          def area(a):
+              return abs(sum(x1 * y2 - x2 * y1
+                             for (x1, y1), (x2, y2) in zip(a, a[1:] + a[:1]))) / 2
+
+
+          def simplificar(puntos, tolerancia):
+              """Douglas-Peucker: quita puntos que casi no cambian la forma."""
+              quedan = {0, len(puntos) - 1}
+              pendientes = [(0, len(puntos) - 1)]
+              while pendientes:
+                  i, j = pendientes.pop()
+                  (ax, ay), (bx, by) = puntos[i], puntos[j]
+                  dx, dy = bx - ax, by - ay
+                  largo = dx * dx + dy * dy
+                  peor, lejos = 0, None
+                  for k in range(i + 1, j):
+                      px, py = puntos[k]
+                      t = 0 if largo == 0 else max(0, min(1, ((px - ax) * dx + (py - ay) * dy) / largo))
+                      d = (px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2
+                      if d > peor:
+                          peor, lejos = d, k
+                  if peor > tolerancia ** 2:
+                      quedan.add(lejos)
+                      pendientes += [(i, lejos), (lejos, j)]
+              return [[round(puntos[k][0], 3), round(puntos[k][1], 3)] for k in sorted(quedan)]
+
+
+          print('Descargando fronteras...', flush=True)
+          with urllib.request.urlopen(FRONTERAS) as r:
+              datos = json.load(r)
+
+          # Un país por código: el territorio más grande con ese código.
+          paises = {}
+          for f in datos['features']:
+              codigo = f['properties']['ISO_A2_EH']
+              if len(codigo) != 2 or not codigo.isalpha():
+                  continue
+              total = sum(area(a) for a in anillos(f['geometry']))
+              if codigo not in paises or total > paises[codigo][0]:
+                  paises[codigo] = (total, f['properties']['NAME_ES'], f['geometry'])
+
+          # Lista mundial para que la app reconozca el país sin usar Google.
+          mundo = []
+          for codigo, (_, nombre, geometria) in sorted(paises.items()):
+              contornos = sorted(anillos(geometria), key=area, reverse=True)
+              utiles = contornos[:1] + [a for a in contornos[1:] if area(a) > 0.002]
+              mundo.append({'c': codigo, 'n': nombre,
+                            'p': [simplificar(a, 0.02) for a in utiles]})
+          with open('paises.json', 'w', encoding='utf-8') as s:
+              json.dump(mundo, s, ensure_ascii=False, separators=(',', ':'))
+
+          # Última copia del mapa mundial publicada por Protomaps.
+          origen = None
+          for dias in range(1, 8):
+              fecha = datetime.date.today() - datetime.timedelta(days=dias)
+              url = f'https://build.protomaps.com/{fecha:%Y%m%d}.pmtiles'
+              if subprocess.run(['curl', '-sfIo', '/dev/null', url]).returncode == 0:
+                  origen = url
+                  break
+          if origen is None:
+              sys.exit('No se encontró el mapa mundial de Protomaps.')
+
+          etiqueta = f"mapas-{datetime.date.today():%Y%m%d}-{os.environ['GITHUB_RUN_NUMBER']}"
+          correr('gh', 'release', 'create', etiqueta, '--draft',
+                 '--title', etiqueta, '--notes', 'Datos © OpenStreetMap contributors (ODbL)')
+
+          catalogo, informe = [], []
+          for codigo in CODIGOS:
+              if codigo not in paises:
+                  informe.append(f'{codigo}: código desconocido')
+                  continue
+              _, nombre, geometria = paises[codigo]
+              archivo = f'{codigo.lower()}.pmtiles'
+              print(f'=== {nombre} ===', flush=True)
+              try:
+                  with open('region.geojson', 'w') as s:
+                      json.dump({'type': 'Feature', 'properties': {}, 'geometry': geometria}, s)
+                  correr('./pmtiles', 'extract', origen, archivo,
+                         '--region=region.geojson', '--maxzoom=15')
+                  peso = os.path.getsize(archivo)
+                  megas = round(peso / 1024 / 1024)
+                  if peso > MAXIMO:
+                      informe.append(f'{nombre}: {megas} MB, DEMASIADO GRANDE (hay que dividirlo)')
+                  else:
+                      correr('gh', 'release', 'upload', etiqueta, archivo)
+                      puntos = [p for a in anillos(geometria) for p in a]
+                      xs, ys = [p[0] for p in puntos], [p[1] for p in puntos]
+                      catalogo.append({
+                          'id': codigo, 'nombre': nombre, 'archivo': archivo, 'bytes': peso,
+                          'limites': [round(v, 3) for v in (min(xs), min(ys), max(xs), max(ys))],
+                      })
+                      informe.append(f'{nombre}: {megas} MB')
+              except subprocess.CalledProcessError as e:
+                  informe.append(f'{nombre}: FALLÓ ({e.returncode})')
+              finally:
+                  if os.path.exists(archivo):
+                      os.remove(archivo)
+
+          resumen = '\n'.join(f'- {linea}' for linea in informe)
+          print(resumen)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as s:
+              s.write(resumen + '\n')
+
+          # Sin Cuba no se publica: así la app nunca pierde el mapa que ya tenía.
+          if not any(r['id'] == 'CU' for r in catalogo):
+              sys.exit('Falta Cuba; la publicación queda como borrador.')
+
+          with open('mapas.json', 'w', encoding='utf-8') as s:
+              json.dump(catalogo, s, ensure_ascii=False)
+          correr('gh', 'release', 'upload', etiqueta, 'mapas.json', 'paises.json')
+          correr('gh', 'release', 'edit', etiqueta, '--draft=false', '--latest')
+          FIN
