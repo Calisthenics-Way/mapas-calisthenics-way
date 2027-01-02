@@ -1,15 +1,8 @@
-# Genera un mapa por país y los publica en Releases.
+# Genera los mapas de América y los publica en Releases.
 name: Generar mapas
 
 on:
   workflow_dispatch:
-    inputs:
-      codigos:
-        description: 'Países (códigos separados por espacio)'
-        default: 'CU DO HT JM PR TT BS MX GT BZ SV HN NI CR PA CO VE GY SR EC PE BR BO PY CL AR UY'
-      max_mb:
-        description: 'Tamaño máximo de un mapa en MB'
-        default: '1900'
 
 permissions:
   contents: write
@@ -17,7 +10,7 @@ permissions:
 jobs:
   mapas:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 355
     steps:
       - name: Instalar pmtiles
         env:
@@ -30,16 +23,72 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          CODIGOS: ${{ inputs.codigos }}
-          MAX_MB: ${{ inputs.max_mb }}
         run: |
           python3 - <<'FIN'
           import datetime, json, os, subprocess, sys, urllib.request
 
-          CODIGOS = os.environ['CODIGOS'].split()
-          MAXIMO = int(os.environ['MAX_MB']) * 1024 * 1024
-          FRONTERAS = ('https://raw.githubusercontent.com/nvkelso/natural-earth-vector/'
-                       'master/geojson/ne_10m_admin_0_countries.geojson')
+          MEGA = 1024 * 1024
+          IDEAL_REGION = 700 * MEGA   # Por encima, una región se parte en dos.
+          MAXIMO = 1900 * MEGA        # GitHub no admite archivos mayores.
+
+          BASE = ('https://raw.githubusercontent.com/nvkelso/natural-earth-vector/'
+                  'master/geojson/ne_10m_admin_')
+
+          # Toda América.
+          AMERICA = (
+              'AG AI AR AW BB BL BM BO BQ BR BS BZ CA CL CO CR CU CW DM DO EC FK GD GF '
+              'GL GP GT GY HN HT JM KN KY LC MF MQ MS MX NI PA PE PM PR PY SR SV SX TC '
+              'TT US UY VC VE VG VI'
+          ).split()
+
+          # Países grandes: región = (código, nombre, estados o provincias).
+          REGIONES = {
+              'AR': [
+                  ('NOA', 'Noroeste', 'A Y T K G F'),
+                  ('NEA', 'Noreste', 'H P N W'),
+                  ('CUY', 'Cuyo', 'M J D'),
+                  ('CEN', 'Centro', 'X S E L'),
+                  ('BUE', 'Buenos Aires', 'B C'),
+                  ('PAT', 'Patagonia', 'Q R U Z V'),
+              ],
+              'BR': [
+                  ('N', 'Norte', 'AC AM RR RO AP PA TO'),
+                  ('NE', 'Nordeste', 'MA PI CE RN PB PE AL SE BA'),
+                  ('CO', 'Centro-Oeste', 'MT MS GO DF'),
+                  ('SE', 'Sudeste', 'SP RJ MG ES'),
+                  ('S', 'Sur', 'PR SC RS'),
+              ],
+              'CA': [
+                  ('OES', 'Oeste', 'BC YT'),
+                  ('PRA', 'Praderas', 'AB SK MB'),
+                  ('ON', 'Ontario', 'ON'),
+                  ('QC', 'Quebec', 'QC'),
+                  ('ATL', 'Atlántico', 'NB NS PE NL'),
+                  ('NOR', 'Norte', 'NT NU'),
+              ],
+              'MX': [
+                  ('NOO', 'Noroeste', 'BCN BCS SON SIN CHH DUR'),
+                  ('NOE', 'Noreste', 'COA NLE TAM SLP ZAC'),
+                  ('OCC', 'Occidente', 'JAL NAY COL MIC AGU GUA'),
+                  ('CEN', 'Centro', 'DIF MEX MOR PUE TLA HID QUE'),
+                  ('SUR', 'Sur', 'GRO OAX CHP VER TAB'),
+                  ('PEN', 'Península de Yucatán', 'CAM YUC ROO'),
+              ],
+              'US': [
+                  ('NE', 'Noreste', 'ME NH VT MA RI CT NY'),
+                  ('ATM', 'Atlántico Medio', 'PA NJ DE MD DC VA WV'),
+                  ('SE', 'Sureste', 'NC SC GA AL TN KY MS'),
+                  ('FL', 'Florida', 'FL'),
+                  ('LAG', 'Grandes Lagos', 'OH MI IN IL WI'),
+                  ('LLA', 'Llanuras', 'MN IA MO ND SD NE KS'),
+                  ('CS', 'Centro Sur', 'TX AR LA OK'),
+                  ('MON', 'Montañas', 'MT ID WY CO UT NV AZ NM'),
+                  ('NOP', 'Noroeste', 'WA OR'),
+                  ('CAL', 'California', 'CA'),
+                  ('AK', 'Alaska', 'AK'),
+                  ('HI', 'Hawái', 'HI'),
+              ],
+          }
 
 
           def correr(*orden):
@@ -80,13 +129,30 @@ jobs:
               return [[round(puntos[k][0], 3), round(puntos[k][1], 3)] for k in sorted(quedan)]
 
 
+          def leer(nombre):
+              with urllib.request.urlopen(f'{BASE}{nombre}.geojson') as r:
+                  return json.load(r)['features']
+
+
+          def como_multi(partes):
+              return {'type': 'MultiPolygon', 'coordinates': partes}
+
+
+          def partes(geometria):
+              c = geometria['coordinates']
+              return [c] if geometria['type'] == 'Polygon' else c
+
+
+          def centro(geometria):
+              mayor = max(anillos(geometria), key=area)
+              return [sum(p[i] for p in mayor) / len(mayor) for i in (0, 1)]
+
+
           print('Descargando fronteras...', flush=True)
-          with urllib.request.urlopen(FRONTERAS) as r:
-              datos = json.load(r)
 
           # Un país por código: el territorio más grande con ese código.
           paises = {}
-          for f in datos['features']:
+          for f in leer('0_countries'):
               codigo = f['properties']['ISO_A2_EH']
               if len(codigo) != 2 or not codigo.isalpha():
                   continue
@@ -94,15 +160,35 @@ jobs:
               if codigo not in paises or total > paises[codigo][0]:
                   paises[codigo] = (total, f['properties']['NAME_ES'], f['geometry'])
 
-          # Lista mundial para que la app reconozca el país sin usar Google.
-          mundo = []
-          for codigo, (_, nombre, geometria) in sorted(paises.items()):
-              contornos = sorted(anillos(geometria), key=area, reverse=True)
-              utiles = contornos[:1] + [a for a in contornos[1:] if area(a) > 0.002]
-              mundo.append({'c': codigo, 'n': nombre,
-                            'p': [simplificar(a, 0.02) for a in utiles]})
-          with open('paises.json', 'w', encoding='utf-8') as s:
-              json.dump(mundo, s, ensure_ascii=False, separators=(',', ':'))
+          # Territorios que en la lista anterior van unidos a su metrópoli.
+          unidades = {}
+          for f in leer('0_map_units'):
+              codigo = f['properties']['ISO_A2_EH']
+              if codigo in ('FR', 'NL', 'GF', 'GP', 'MQ', 'BQ'):
+                  unidades.setdefault(codigo, []).append(f)
+          for codigo, grupo in unidades.items():
+              grupo.sort(key=lambda f: -sum(area(a) for a in anillos(f['geometry'])))
+              paises[codigo] = (0, grupo[0]['properties']['NAME_ES'], como_multi(
+                  [p for f in grupo for p in partes(f['geometry'])]))
+
+          estados = {f['properties']['iso_3166_2']: f['geometry']
+                     for f in leer('1_states_provinces')
+                     if f['properties']['iso_a2'] in REGIONES}
+
+          # Lista de mapas a generar: (id, nombre, geometría, estados).
+          pendientes = []
+          for codigo in AMERICA:
+              if codigo not in paises:
+                  print('Código sin fronteras:', codigo)
+                  continue
+              nombre = paises[codigo][1]
+              if codigo not in REGIONES:
+                  pendientes.append((codigo, nombre, paises[codigo][2], []))
+                  continue
+              for sigla, region, lista in REGIONES[codigo]:
+                  dentro = [estados[f'{codigo}-{e}'] for e in lista.split()]
+                  pendientes.append((f'{codigo}-{sigla}', f'{nombre} ({region})',
+                                     None, dentro))
 
           # Última copia del mapa mundial publicada por Protomaps.
           origen = None
@@ -119,23 +205,44 @@ jobs:
           correr('gh', 'release', 'create', etiqueta, '--draft',
                  '--title', etiqueta, '--notes', 'Datos © OpenStreetMap contributors (ODbL)')
 
-          catalogo, informe = [], []
-          for codigo in CODIGOS:
-              if codigo not in paises:
-                  informe.append(f'{codigo}: código desconocido')
-                  continue
-              _, nombre, geometria = paises[codigo]
+          catalogo, informe, finales = [], [], {}
+          while pendientes:
+              codigo, nombre, geometria, dentro = pendientes.pop(0)
+              if dentro:
+                  geometria = como_multi([p for g in dentro for p in partes(g)])
               archivo = f'{codigo.lower()}.pmtiles'
               print(f'=== {nombre} ===', flush=True)
               try:
                   with open('region.geojson', 'w') as s:
                       json.dump({'type': 'Feature', 'properties': {}, 'geometry': geometria}, s)
-                  correr('./pmtiles', 'extract', origen, archivo,
-                         '--region=region.geojson', '--maxzoom=15')
+                  orden = ('./pmtiles', 'extract', origen, archivo,
+                           '--region=region.geojson', '--maxzoom=15')
+                  try:
+                      correr(*orden)
+                  except subprocess.CalledProcessError:
+                      correr(*orden)  # Un segundo intento.
                   peso = os.path.getsize(archivo)
-                  megas = round(peso / 1024 / 1024)
+                  megas = round(peso / MEGA)
+
+                  if peso > IDEAL_REGION and len(dentro) > 1:
+                      # Demasiado grande: se parte en dos mitades vecinas.
+                      centros = [centro(g) for g in dentro]
+                      eje = max((0, 1), key=lambda i: max(c[i] for c in centros)
+                                - min(c[i] for c in centros))
+                      orden_estados = [g for _, g in sorted(
+                          zip(centros, dentro), key=lambda par: par[0][eje])]
+                      mitad = len(dentro) // 2
+                      base = nombre[:-1]
+                      pendientes[:0] = [
+                          (f'{codigo}1', f'{base} 1)', None, orden_estados[:mitad]),
+                          (f'{codigo}2', f'{base} 2)', None, orden_estados[mitad:]),
+                      ]
+                      informe.append(f'{nombre}: {megas} MB, se divide en dos')
+                      continue
+
+                  finales[codigo] = (nombre, geometria)
                   if peso > MAXIMO:
-                      informe.append(f'{nombre}: {megas} MB, DEMASIADO GRANDE (hay que dividirlo)')
+                      informe.append(f'{nombre}: {megas} MB, DEMASIADO GRANDE')
                   else:
                       correr('gh', 'release', 'upload', etiqueta, archivo)
                       puntos = [p for a in anillos(geometria) for p in a]
@@ -146,10 +253,24 @@ jobs:
                       })
                       informe.append(f'{nombre}: {megas} MB')
               except subprocess.CalledProcessError as e:
+                  finales[codigo] = (nombre, geometria)
                   informe.append(f'{nombre}: FALLÓ ({e.returncode})')
               finally:
                   if os.path.exists(archivo):
                       os.remove(archivo)
+
+          # Lista mundial para que la app reconozca el país o la región.
+          for codigo, (_, nombre, geometria) in paises.items():
+              if codigo not in REGIONES:
+                  finales.setdefault(codigo, (nombre, geometria))
+          mundo = []
+          for codigo, (nombre, geometria) in sorted(finales.items()):
+              contornos = sorted(anillos(geometria), key=area, reverse=True)
+              utiles = contornos[:1] + [a for a in contornos[1:] if area(a) > 0.002]
+              mundo.append({'c': codigo, 'n': nombre,
+                            'p': [simplificar(a, 0.02) for a in utiles]})
+          with open('paises.json', 'w', encoding='utf-8') as s:
+              json.dump(mundo, s, ensure_ascii=False, separators=(',', ':'))
 
           resumen = '\n'.join(f'- {linea}' for linea in informe)
           print(resumen)
